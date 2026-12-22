@@ -2,11 +2,12 @@ data:
   pairs: ["de-en", "en-ru", "en-zh"]
   raw_dir: "data/raw"
   processed_dir: "data/processed"
-  download_sample_size: 200000  # set to null for the full OPUS-100 split
+  download_sample_size: null  # null = full OPUS-100 split (~1M pairs each), or e.g. 200000
 
 tokenizer:
   model_path: "tokenizer/trained/spm.model"
-  vocab_size: 16000
+  vocab_size: 32000
+  input_sentence_size: 5000000  # sentences sampled for tokenizer training (0 = all)
 
 model:
   d_model: 256

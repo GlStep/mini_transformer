@@ -4,10 +4,13 @@ from typing import cast
 
 from datasets import DatasetDict, load_from_disk
 
-RAW_DIR = Path(__file__).parent / "raw"
-PROCESSED_DIR = Path(__file__).parent / "processed"
+from mini_transformer.config import load_config
 
-LANG_PAIRS = ["de-en", "en-ru", "en-zh"]
+ROOT = Path(__file__).parent.parent
+cfg = load_config(ROOT / "config.yaml")
+
+RAW_DIR = ROOT / cfg.data.raw_dir
+PROCESSED_DIR = ROOT / cfg.data.processed_dir
 
 LEN_RATIO_BOUNDS = {
     "de-en": (0.34, 3.0),
@@ -71,5 +74,5 @@ def preprocess_pair(pair: str):
     print(f"Preprocessed {pair} dataset saved to {output_dir}")
 
 if __name__ == "__main__":
-    for pair in LANG_PAIRS:
+    for pair in cfg.data.pairs:
         preprocess_pair(pair)

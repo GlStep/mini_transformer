@@ -35,3 +35,6 @@ checkpoints/
 # Editor files
 .vscode/
 .idea/
+
+# rebuilt from the data, only spm.model / spm.vocab are tracked
+tokenizer/trained/corpus.txt

@@ -16,6 +16,7 @@ class DataConfig:
 class TokenizerConfig:
     model_path: str
     vocab_size: int
+    input_sentence_size: int = 0  # 0 = use the whole corpus
 
 
 @dataclass
