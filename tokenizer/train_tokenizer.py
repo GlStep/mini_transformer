@@ -11,7 +11,7 @@ cfg = load_config(ROOT / "config.yaml")
 
 PROCESSED_DIR = ROOT / cfg.data.processed_dir
 TOKENIZER_DIR = Path(__file__).parent / "trained"
-CORPUS_PATH = TOKENIZER_DIR / "corpus.txt"  # not tracked in git, rebuilt from the data
+CORPUS_PATH = TOKENIZER_DIR / "corpus.txt"
 
 SPECIAL_TOKENS = ["<2en>", "<2de>", "<2ru>", "<2zh>"]
 
@@ -40,7 +40,7 @@ def train_tokenizer() -> None:
         vocab_size=cfg.tokenizer.vocab_size,
         model_type="bpe",
         character_coverage=0.9999,
-        # randomly sample this many sentences instead of loading the whole corpus into RAM
+        byte_fallback=True,
         input_sentence_size=cfg.tokenizer.input_sentence_size,
         shuffle_input_sentence=True,
         pad_id=0,

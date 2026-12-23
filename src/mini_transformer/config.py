@@ -36,6 +36,9 @@ class TrainingConfig:
     grad_clip: float
     warmup_steps: int
     checkpoint_dir: str
+    seed: int = 42
+    save_every_steps: int = 2000
+    keep_last_checkpoints: int = 3
 
 
 @dataclass
@@ -49,6 +52,11 @@ class Config:
 def load_config(path: str | Path = "config.yaml") -> Config:
     with open(path) as f:
         raw = yaml.safe_load(f)
+    return config_from_dict(raw)
+
+
+def config_from_dict(raw: dict) -> Config:
+    """Also used to rebuild the config stored inside a checkpoint (saved with dataclasses.asdict)."""
     return Config(
         data=DataConfig(**raw["data"]),
         tokenizer=TokenizerConfig(**raw["tokenizer"]),

@@ -1,3 +1,6 @@
+import argparse
+import signal
+from dataclasses import asdict
 from pathlib import Path
 from tqdm import tqdm
 
@@ -5,14 +8,13 @@ import sentencepiece as spm
 import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
+from mini_transformer.checkpoint import latest_checkpoint, load_checkpoint, save_checkpoint
 from mini_transformer.data.dataset import TranslationDataset, collate_fn
 from mini_transformer.model.transformer import Transformer
-from mini_transformer.config import load_config
+from mini_transformer.config import Config, load_config
 
-
-cfg = load_config("config.yaml")
 
 def get_device() -> torch.device:
     if torch.cuda.is_available():
@@ -39,45 +41,83 @@ def make_lr_lambda(d_model: int, warmup_steps: int):
     return lr_lambda
 
 
-def run_epoch(model, loader, optimizer, loss_fn, device, pad_id, scheduler, train: bool):
-    model.train(train)
+class StopRequest:
+    def __init__(self):
+        self.requested = False
+        signal.signal(signal.SIGINT, self._handle)
+        signal.signal(signal.SIGTERM, self._handle)
+
+    def _handle(self, signum, frame):
+        if self.requested:
+            raise KeyboardInterrupt
+        print(f"\nReceived signal {signum}, saving checkpoint after the current step...")
+        self.requested = True
+
+
+def epoch_loader(train_ds, cfg: Config, pad_id: int, epoch: int, skip_batches: int) -> DataLoader:
+    generator = torch.Generator().manual_seed(cfg.training.seed + epoch)
+    indices = torch.randperm(len(train_ds), generator=generator).tolist()
+    indices = indices[skip_batches * cfg.training.batch_size:]
+    # own generator: otherwise creating the iterator draws from the global RNG and shifts the dropout masks after a resume
+    return DataLoader(Subset(train_ds, indices), batch_size=cfg.training.batch_size, shuffle=False, collate_fn=lambda b: collate_fn(b, pad_id), generator=generator)
+
+
+def compute_loss(model, batch, loss_fn, device):
+    src = batch["src_ids"].to(device)
+    tgt = batch["tgt_ids"].to(device)
+
+    tgt_input = tgt[:, :-1]
+    tgt_target = tgt[:, 1:]
+
+    src_mask, tgt_self_mask, cross_mask = make_masks(model, src, tgt_input)
+    logits = model(src, tgt_input, src_mask=src_mask, self_mask=tgt_self_mask, cross_mask=cross_mask)
+    loss = loss_fn(logits.reshape(-1, logits.size(-1)), tgt_target.reshape(-1))
+    return loss, tgt_target
+
+
+@torch.no_grad()
+def evaluate(model, loader, loss_fn, device, pad_id):
+    model.eval()
     total_loss = 0.0
     total_tokens = 0
-    step_losses = []
-
-    desc = "train" if train else "validation"
-    for batch in tqdm(loader, desc=desc):
-        src = batch["src_ids"].to(device)
-        tgt = batch["tgt_ids"].to(device)
-
-        tgt_input = tgt[:, :-1]
-        tgt_target = tgt[:, 1:]
-
-        src_mask, tgt_self_mask, cross_mask = make_masks(model, src, tgt_input)
-
-        with torch.set_grad_enabled(train):
-            logits = model(src, tgt_input, src_mask=src_mask, self_mask=tgt_self_mask, cross_mask=cross_mask)
-            loss = loss_fn(logits.reshape(-1, logits.size(-1)), tgt_target.reshape(-1))
-
-            if train:
-                optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
-                optimizer.step()
-                scheduler.step()
-
+    for batch in tqdm(loader, desc="validation"):
+        loss, tgt_target = compute_loss(model, batch, loss_fn, device)
         n_tokens = (tgt_target != pad_id).sum().item()
         total_loss += loss.item() * n_tokens
         total_tokens += n_tokens
-        step_losses.append(loss.item())
+    return total_loss / total_tokens
 
-    return total_loss / total_tokens, step_losses
+
+def rng_state() -> dict:
+    state = {"torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    if torch.backends.mps.is_available():
+        state["mps"] = torch.mps.get_rng_state()
+    return state
+
+def restore_rng_state(state: dict) -> None:
+    torch.set_rng_state(state["torch"].cpu())
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+    if "mps" in state and torch.backends.mps.is_available():
+        torch.mps.set_rng_state(state["mps"].cpu())
+
 
 def main():
-    device = get_device()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--resume", default=None, help="path to a checkpoint, or 'latest' for the newest one in checkpoint_dir")
+    parser.add_argument("--device", default=None, help="force a device (cpu, cuda, mps); default: best available")
+    parser.add_argument("--max-steps", type=int, default=None, help="stop (and save) after this many total steps, for quick tests")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    checkpoint_dir = Path(cfg.training.checkpoint_dir)
+    device = torch.device(args.device) if args.device else get_device()
     print(f"Using device: {device}")
 
-    all_train_losses = []
+    torch.manual_seed(cfg.training.seed)
 
     sp = spm.SentencePieceProcessor(model_file=str(cfg.tokenizer.model_path))
     pad_id = sp.pad_id()
@@ -85,36 +125,118 @@ def main():
 
     train_ds = TranslationDataset(cfg.data.pairs, Path(cfg.data.processed_dir), Path(cfg.tokenizer.model_path), split="train", max_len=cfg.model.max_len)
     val_ds = TranslationDataset(cfg.data.pairs, Path(cfg.data.processed_dir), Path(cfg.tokenizer.model_path), split="validation", max_len=cfg.model.max_len)
-
-    train_loader = DataLoader(train_ds, batch_size=cfg.training.batch_size, shuffle=True, collate_fn=lambda b: collate_fn(b, pad_id))
-    val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, collate_fn=lambda b: collate_fn(b, pad_id))
+    val_loader = DataLoader(val_ds, batch_size=cfg.training.batch_size, shuffle=False, collate_fn=lambda b: collate_fn(b, pad_id), generator=torch.Generator())
 
     model = Transformer(vocab_size=vocab_size, d_model=cfg.model.d_model, n_heads=cfg.model.n_heads, d_ff=cfg.model.d_ff, n_layers=cfg.model.n_layers, dropout=cfg.model.dropout, pad_id=pad_id).to(device)
+    print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     optimizer = torch.optim.Adam(model.parameters(), lr=1, betas=(0.9, 0.98), eps=1e-9)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=make_lr_lambda(cfg.model.d_model, cfg.training.warmup_steps))
     loss_fn = nn.CrossEntropyLoss(ignore_index=pad_id, label_smoothing=0.1)
 
-    Path(cfg.training.checkpoint_dir).mkdir(exist_ok=True)
+    global_step = 0
+    start_epoch = 0
+    batches_done = 0  # batches already trained in start_epoch
+    all_train_losses: list[float] = []
+    val_losses: list[float] = []
 
-    for epoch in range(cfg.training.num_epochs):
-        train_loss, train_losses = run_epoch(model, train_loader, optimizer, loss_fn, device, pad_id, scheduler, train=True)
-        val_loss, _ = run_epoch(model, val_loader, optimizer, loss_fn, device, pad_id, scheduler, train=False)
+    if args.resume:
+        resume_path = latest_checkpoint(checkpoint_dir) if args.resume == "latest" else Path(args.resume)
+        if resume_path is None:
+            print(f"No checkpoint found in {checkpoint_dir}, starting from scratch")
+        else:
+            state = load_checkpoint(resume_path, device)
+            if state["vocab_size"] != vocab_size:
+                raise ValueError(f"Checkpoint vocab size {state['vocab_size']} != tokenizer vocab size {vocab_size}")
+            if state["config"]["model"] != asdict(cfg.model):
+                raise ValueError(f"Checkpoint model config {state['config']['model']} != current {asdict(cfg.model)}")
+            model.load_state_dict(state["model"])
+            optimizer.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
+            restore_rng_state(state["rng"])
+            global_step = state["global_step"]
+            start_epoch = state["epoch"]
+            batches_done = state["batches_done"]
+            all_train_losses = state["train_losses"]
+            val_losses = state["val_losses"]
+            print(f"Resumed from {resume_path}: step {global_step}, epoch {start_epoch + 1}, batch {batches_done}")
 
-        all_train_losses.extend(train_losses)
+    def save(epoch: int, batches_done_in_epoch: int) -> None:
+        state = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "rng": rng_state(),
+            "global_step": global_step,
+            "epoch": epoch,
+            "batches_done": batches_done_in_epoch,
+            "train_losses": all_train_losses,
+            "val_losses": val_losses,
+            "config": asdict(cfg),
+            "vocab_size": vocab_size,
+            "pad_id": pad_id,
+        }
+        path = save_checkpoint(state, checkpoint_dir, global_step, cfg.training.keep_last_checkpoints)
+        print(f"Saved checkpoint: {path}")
 
-        print(f"Epoch {epoch + 1}/{cfg.training.num_epochs} - Train Loss: {train_loss:.4f} - Val Loss: {val_loss:.4f}")
+    stop = StopRequest()
+    finished = True
 
-        checkpoint_path = Path(cfg.training.checkpoint_dir) / f"transformer_epoch_{epoch + 1}.pt"
-        torch.save(model.state_dict(), checkpoint_path)
-        print(f"Saved checkpoint: {checkpoint_path}")
+    for epoch in range(start_epoch, cfg.training.num_epochs):
+        skip = batches_done if epoch == start_epoch else 0
+        train_loader = epoch_loader(train_ds, cfg, pad_id, epoch, skip)
+        model.train()
+
+        epoch_loss = 0.0
+        epoch_tokens = 0
+        batch_idx = skip
+        for batch in tqdm(train_loader, desc=f"train epoch {epoch + 1}", initial=skip, total=skip + len(train_loader)):
+            loss, tgt_target = compute_loss(model, batch, loss_fn, device)
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip)
+            optimizer.step()
+            scheduler.step()
+
+            global_step += 1
+            batch_idx += 1
+
+            n_tokens = (tgt_target != pad_id).sum().item()
+            epoch_loss += loss.item() * n_tokens
+            epoch_tokens += n_tokens
+            all_train_losses.append(loss.item())
+
+            hit_max_steps = args.max_steps is not None and global_step >= args.max_steps
+            if stop.requested or hit_max_steps:
+                save(epoch, batch_idx)
+                finished = False
+                break
+            if global_step % cfg.training.save_every_steps == 0:
+                save(epoch, batch_idx)
+
+        if not finished:
+            break
+
+        val_loss = evaluate(model, val_loader, loss_fn, device, pad_id)
+        val_losses.append(val_loss)
+        print(f"Epoch {epoch + 1}/{cfg.training.num_epochs} - Train Loss: {epoch_loss / max(epoch_tokens, 1):.4f} - Val Loss: {val_loss:.4f}")
+
+        save(epoch + 1, 0)
+
+    if finished:
+        torch.save({"model": model.state_dict(), "config": asdict(cfg), "vocab_size": vocab_size, "pad_id": pad_id, "global_step": global_step},
+                   checkpoint_dir / "model_final.pt")
+        print(f"Training finished, final weights: {checkpoint_dir / 'model_final.pt'}")
+    else:
+        print(f"Stopped at step {global_step}. Continue with: uv run python train.py --config {args.config} --resume latest")
 
     plt.plot(all_train_losses)
     plt.title("Training Loss")
     plt.xlabel("Steps")
     plt.ylabel("Loss")
-    plt.savefig(Path(cfg.training.checkpoint_dir) / "training_loss.png")
-    print(f"Saved training loss plot: {Path(cfg.training.checkpoint_dir) / 'training_loss.png'}")
+    plt.savefig(checkpoint_dir / "training_loss.png")
+    print(f"Saved training loss plot: {checkpoint_dir / 'training_loss.png'}")
 
 if __name__ == "__main__":
     main()
