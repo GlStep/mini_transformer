@@ -23,7 +23,8 @@ class HubSync:
         self.api.create_repo(repo_id, private=True, exist_ok=True)
         print(f"Hub sync enabled: https://huggingface.co/{repo_id} (every {push_every_minutes} min)")
 
-    def maybe_push(self, checkpoint_path: Path, step: int, force: bool = False) -> None:
+    def maybe_push(self, checkpoint_path: Path, step: int, force: bool = False, summary: str = "") -> None:
+        """summary ends up in the commit title, so the repo history on the website shows the progress."""
         if step == self.last_pushed_step:
             return
         if not force and time.monotonic() - self.last_push < self.push_every_seconds:
@@ -46,7 +47,7 @@ class HubSync:
             path_or_fileobj=str(staged),
             path_in_repo=LATEST_NAME,
             repo_id=self.repo_id,
-            commit_message=f"checkpoint step {step}",
+            commit_message=f"step {step} · {summary}" if summary else f"step {step}",
             run_as_future=True,
         )
         future.add_done_callback(lambda f: self._upload_done(f, staged, step))

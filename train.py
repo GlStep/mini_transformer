@@ -198,7 +198,12 @@ def main():
         path = save_checkpoint(state, checkpoint_dir, global_step, cfg.training.keep_last_checkpoints)
         print(f"Saved checkpoint: {path}")
         if hub is not None:
-            hub.maybe_push(path, global_step, force=force_push)
+            recent = all_train_losses[-200:]
+            summary = [f"loss {sum(recent) / max(len(recent), 1):.3f}"]
+            if val_losses:
+                summary.append(f"val {val_losses[-1]:.3f}")
+            summary += [f"{train_seconds() / 3600:.1f}h", f"epoch {epoch + 1 if batches_done_in_epoch else epoch}"]
+            hub.maybe_push(path, global_step, force=force_push, summary=" · ".join(summary))
 
     stop = StopRequest()
     finished = True
