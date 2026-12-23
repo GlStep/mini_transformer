@@ -7,11 +7,13 @@ from tqdm import tqdm
 import sentencepiece as spm
 import matplotlib.pyplot as plt
 import torch
+import yaml
 import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
 
 from mini_transformer.checkpoint import latest_checkpoint, load_checkpoint, save_checkpoint
 from mini_transformer.data.dataset import TranslationDataset, collate_fn
+from mini_transformer.hub import HubSync, download_latest
 from mini_transformer.model.transformer import Transformer
 from mini_transformer.config import Config, load_config
 
@@ -107,7 +109,7 @@ def restore_rng_state(state: dict) -> None:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config.yaml")
-    parser.add_argument("--resume", default=None, help="path to a checkpoint, or 'latest' for the newest one in checkpoint_dir")
+    parser.add_argument("--resume", default=None, help="path to a checkpoint, 'latest' (newest local one, else latest.pt from the hub repo) or 'hub' (always from the hub)")
     parser.add_argument("--device", default=None, help="force a device (cpu, cuda, mps); default: best available")
     parser.add_argument("--max-steps", type=int, default=None, help="stop (and save) after this many total steps, for quick tests")
     args = parser.parse_args()
@@ -118,6 +120,8 @@ def main():
     print(f"Using device: {device}")
 
     torch.manual_seed(cfg.training.seed)
+
+    hub = HubSync(cfg.hub.repo_id, cfg.hub.push_every_minutes, checkpoint_dir / "hub_staging") if cfg.hub.repo_id else None
 
     sp = spm.SentencePieceProcessor(model_file=str(cfg.tokenizer.model_path))
     pad_id = sp.pad_id()
@@ -141,7 +145,13 @@ def main():
     val_losses: list[float] = []
 
     if args.resume:
-        resume_path = latest_checkpoint(checkpoint_dir) if args.resume == "latest" else Path(args.resume)
+        if args.resume in ("latest", "hub"):
+            resume_path = latest_checkpoint(checkpoint_dir) if args.resume == "latest" else None
+            if resume_path is None and cfg.hub.repo_id:
+                print(f"Looking for {cfg.hub.repo_id}/latest.pt on the hub...")
+                resume_path = download_latest(cfg.hub.repo_id, checkpoint_dir)
+        else:
+            resume_path = Path(args.resume)
         if resume_path is None:
             print(f"No checkpoint found in {checkpoint_dir}, starting from scratch")
         else:
@@ -161,7 +171,7 @@ def main():
             val_losses = state["val_losses"]
             print(f"Resumed from {resume_path}: step {global_step}, epoch {start_epoch + 1}, batch {batches_done}")
 
-    def save(epoch: int, batches_done_in_epoch: int) -> None:
+    def save(epoch: int, batches_done_in_epoch: int, force_push: bool = False) -> None:
         state = {
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -178,6 +188,8 @@ def main():
         }
         path = save_checkpoint(state, checkpoint_dir, global_step, cfg.training.keep_last_checkpoints)
         print(f"Saved checkpoint: {path}")
+        if hub is not None:
+            hub.maybe_push(path, global_step, force=force_push)
 
     stop = StopRequest()
     finished = True
@@ -209,7 +221,7 @@ def main():
 
             hit_max_steps = args.max_steps is not None and global_step >= args.max_steps
             if stop.requested or hit_max_steps:
-                save(epoch, batch_idx)
+                save(epoch, batch_idx, force_push=True)
                 finished = False
                 break
             if global_step % cfg.training.save_every_steps == 0:
@@ -222,7 +234,7 @@ def main():
         val_losses.append(val_loss)
         print(f"Epoch {epoch + 1}/{cfg.training.num_epochs} - Train Loss: {epoch_loss / max(epoch_tokens, 1):.4f} - Val Loss: {val_loss:.4f}")
 
-        save(epoch + 1, 0)
+        save(epoch + 1, 0, force_push=True)
 
     if finished:
         torch.save({"model": model.state_dict(), "config": asdict(cfg), "vocab_size": vocab_size, "pad_id": pad_id, "global_step": global_step},
@@ -237,6 +249,17 @@ def main():
     plt.ylabel("Loss")
     plt.savefig(checkpoint_dir / "training_loss.png")
     print(f"Saved training loss plot: {checkpoint_dir / 'training_loss.png'}")
+
+    if hub is not None:
+        hub.wait()
+        if finished:
+            with open(checkpoint_dir / "config_used.yaml", "w") as f:
+                yaml.safe_dump(asdict(cfg), f, sort_keys=False)
+            hub.push_final({
+                "final/model_final.pt": checkpoint_dir / "model_final.pt",
+                "final/training_loss.png": checkpoint_dir / "training_loss.png",
+                "final/config.yaml": checkpoint_dir / "config_used.yaml",
+            })
 
 if __name__ == "__main__":
     main()

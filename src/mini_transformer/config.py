@@ -42,11 +42,18 @@ class TrainingConfig:
 
 
 @dataclass
+class HubConfig:
+    repo_id: str | None = None  # None = no hub sync
+    push_every_minutes: float = 30
+
+
+@dataclass
 class Config:
     data: DataConfig
     tokenizer: TokenizerConfig
     model: ModelConfig
     training: TrainingConfig
+    hub: HubConfig = field(default_factory=HubConfig)
 
 
 def load_config(path: str | Path = "config.yaml") -> Config:
@@ -62,4 +69,5 @@ def config_from_dict(raw: dict) -> Config:
         tokenizer=TokenizerConfig(**raw["tokenizer"]),
         model=ModelConfig(**raw["model"]),
         training=TrainingConfig(**raw["training"]),
+        hub=HubConfig(**(raw.get("hub") or {})),
     )
