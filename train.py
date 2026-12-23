@@ -1,5 +1,6 @@
 import argparse
 import signal
+import time
 from dataclasses import asdict
 from pathlib import Path
 from tqdm import tqdm
@@ -143,6 +144,7 @@ def main():
     batches_done = 0  # batches already trained in start_epoch
     all_train_losses: list[float] = []
     val_losses: list[float] = []
+    train_seconds_before = 0.0  # training time of earlier runs, so max_hours counts across resumes
 
     if args.resume:
         if args.resume in ("latest", "hub"):
@@ -169,7 +171,13 @@ def main():
             batches_done = state["batches_done"]
             all_train_losses = state["train_losses"]
             val_losses = state["val_losses"]
+            train_seconds_before = state.get("train_seconds", 0.0)
             print(f"Resumed from {resume_path}: step {global_step}, epoch {start_epoch + 1}, batch {batches_done}")
+
+    t_start = time.monotonic()
+
+    def train_seconds() -> float:
+        return train_seconds_before + time.monotonic() - t_start
 
     def save(epoch: int, batches_done_in_epoch: int, force_push: bool = False) -> None:
         state = {
@@ -182,6 +190,7 @@ def main():
             "batches_done": batches_done_in_epoch,
             "train_losses": all_train_losses,
             "val_losses": val_losses,
+            "train_seconds": train_seconds(),
             "config": asdict(cfg),
             "vocab_size": vocab_size,
             "pad_id": pad_id,
@@ -193,6 +202,10 @@ def main():
 
     stop = StopRequest()
     finished = True
+    time_up = False
+    max_seconds = cfg.training.max_hours * 3600 if cfg.training.max_hours else None
+    if max_seconds:
+        print(f"Time budget: {cfg.training.max_hours} h ({train_seconds_before / 3600:.2f} h already used)")
 
     for epoch in range(start_epoch, cfg.training.num_epochs):
         skip = batches_done if epoch == start_epoch else 0
@@ -224,6 +237,10 @@ def main():
                 save(epoch, batch_idx, force_push=True)
                 finished = False
                 break
+            if max_seconds and train_seconds() >= max_seconds:
+                print(f"\nTime budget of {cfg.training.max_hours} h reached at step {global_step}")
+                time_up = True
+                break
             if global_step % cfg.training.save_every_steps == 0:
                 save(epoch, batch_idx)
 
@@ -234,6 +251,10 @@ def main():
         val_losses.append(val_loss)
         print(f"Epoch {epoch + 1}/{cfg.training.num_epochs} - Train Loss: {epoch_loss / max(epoch_tokens, 1):.4f} - Val Loss: {val_loss:.4f}")
 
+        if time_up:
+            # mid-epoch: resuming later continues in this epoch
+            save(epoch, batch_idx, force_push=True)
+            break
         save(epoch + 1, 0, force_push=True)
 
     if finished:

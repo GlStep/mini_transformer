@@ -39,6 +39,7 @@ class TrainingConfig:
     seed: int = 42
     save_every_steps: int = 2000
     keep_last_checkpoints: int = 3
+    max_hours: float | None = None  # stop cleanly (validate, save, push final) after this much training time
 
 
 @dataclass
