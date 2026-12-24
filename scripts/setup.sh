@@ -4,7 +4,7 @@
 #   git clone https://github.com/GlStep/mini_transformer.git && cd mini_transformer
 #   bash scripts/setup.sh
 #
-# Needs HF_TOKEN (write token) in the environment, set it in the Vast template, not on the command line.
+# Hugging Face login: run `uv run hf auth login` once on the instance (or set HF_TOKEN in the environment).
 # Safe to run again: steps that are already done are skipped.
 set -euo pipefail
 
@@ -16,8 +16,8 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 
 # Vast: in SSH mode the template's env vars are only in /etc/environment (via the on-start script)
 if [[ -z "${HF_TOKEN:-}" && -f /etc/environment ]]; then
-    HF_TOKEN=$(grep -E '^HF_TOKEN=' /etc/environment | head -1 | cut -d= -f2- | tr -d '"' || true)
-    export HF_TOKEN
+    ENV_TOKEN=$(grep -E '^HF_TOKEN=' /etc/environment | head -1 | cut -d= -f2- | tr -d '"' || true)
+    [[ -n "$ENV_TOKEN" ]] && export HF_TOKEN="$ENV_TOKEN"
 fi
 
 step "GPU"
@@ -64,14 +64,12 @@ print(f"matmul OK: {(x @ x).sum().item():.1f}")
 EOF
 
 step "Hugging Face login"
-if [[ -z "${HF_TOKEN:-}" ]]; then
-    echo "WARNING: HF_TOKEN is not set. Checkpoints can't be pushed to the hub."
-    echo "         Set it in the Vast template, or run: export HF_TOKEN=hf_... (then run this script again)"
-else
-    uv run python -c "
+# works with HF_TOKEN or with a token saved by `hf auth login` (~/.cache/huggingface/token)
+if ! uv run python -c "
 from huggingface_hub import HfApi
-info = HfApi().whoami()
-print('logged in as', info['name'])"
+print('logged in as', HfApi().whoami()['name'])" 2>/dev/null; then
+    echo "WARNING: not logged in to Hugging Face, checkpoints can't be pushed to the hub."
+    echo "         Run: uv run hf auth login   (paste a write token when asked, the input stays hidden)"
 fi
 
 step "Data (download + preprocess, skipped if already there)"

@@ -63,8 +63,9 @@ fi
 
 # Vast: in SSH mode the template's env vars are only in /etc/environment (via the on-start script)
 if [[ -z "${HF_TOKEN:-}" && -f /etc/environment ]]; then
-    HF_TOKEN=$(grep -E '^HF_TOKEN=' /etc/environment | head -1 | cut -d= -f2- | tr -d '"' || true)
-    export HF_TOKEN
+    ENV_TOKEN=$(grep -E '^HF_TOKEN=' /etc/environment | head -1 | cut -d= -f2- | tr -d '"' || true)
+    # only export a real value: an empty HF_TOKEN must not shadow a login saved by `hf auth login`
+    [[ -n "$ENV_TOKEN" ]] && export HF_TOKEN="$ENV_TOKEN"
 fi
 
 read -r CKPT_DIR REPO_ID < <(uv run python -c "
@@ -73,7 +74,7 @@ cfg = load_config('$CONFIG')
 print(cfg.training.checkpoint_dir, cfg.hub.repo_id)")
 
 if [[ "$REPO_ID" != "None" && -z "${HF_TOKEN:-}" ]] && ! uv run python -c "from huggingface_hub import HfApi; HfApi().whoami()" >/dev/null 2>&1; then
-    echo "ERROR: hub repo $REPO_ID is configured but there is no HF login (set HF_TOKEN)." >&2
+    echo "ERROR: hub repo $REPO_ID is configured but there is no HF login. Run: uv run hf auth login" >&2
     exit 1
 fi
 
